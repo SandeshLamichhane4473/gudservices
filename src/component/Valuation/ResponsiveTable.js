@@ -1,403 +1,583 @@
-import React, { useState } from "react";
-import { HiCheck, HiZoomIn,HiEye } from "react-icons/hi";
-import { Link } from "react-router-dom";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { HiEye, HiPencilAlt } from "react-icons/hi";
 import Modal from "./Modal";
 import ClientAddModal from "./ClientAddModal";
-import { doc ,setDoc} from "firebase/firestore";
+import EditValuationModal from "./EditValuationModal";
+import { doc, setDoc } from "firebase/firestore";
 import { db } from "../../firebase/Firebase";
 import ExcelJS from "exceljs";
 import { saveAs } from "file-saver";
 
-export default function ResponsiveTable({ data }) {
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+const EMPTY_CLIENT = {
+  created_date: "",
+  valuationFileNo: "",
+  clientOrcompanyName: "",
+  clientAddress: "",
+  clientPhone: "",
+  ownerName: "",
+  ownerAddress: "",
+  ownerPhone: "",
+  latlong: "",
+  fieldchargeCost: "",
+  fmvValue: "",
+  amountofBill: "",
+  latitude: "",
+  longitude: "",
+  bankName: "",
+  bankBranch: "",
+  propertyType: "",
+  property_address: "",
+  plot_no: "",
+};
+
+const EMPTY_FILTERS = {
+  search: "",
+  dateField: "bookCloseDate", // which date the From/To range applies to
+  from: "",
+  to: "",
+  minReceived: "",
+  maxReceived: "",
+  payment: "all",
+};
+
+const DATE_FIELDS = [
+  { value: "bookCloseDate", label: "Book Making Date" },
+  { value: "created_date", label: "Created Date" },
+];
+
+const PAYMENT_OPTIONS = [
+  { value: "all", label: "All" },
+  { value: "any", label: "Any amount received" },
+  { value: "full", label: "Fully received" },
+  { value: "partial", label: "Partially received" },
+  { value: "not_received", label: "Not received" },
+];
+
+// "1,50,000" -> 150000 ; "" / undefined / "abc" -> null
+const toNumber = (v) => {
+  if (v === undefined || v === null || v === "") return null;
+  const n = Number(String(v).replace(/,/g, "").trim());
+  return isNaN(n) ? null : n;
+};
+
+const formatAmount = (v) => {
+  const n = toNumber(v);
+  return n === null ? v || "" : n.toLocaleString("en-IN");
+};
+
+// Turns every date format used in the app into "YYYY-MM-DD" so dates
+// can be compared as plain strings:
+//  - "2026-05-14"            (Book Making Date from <input type="date">)
+//  - 1715670000 / 1715670000000 (created_date in seconds or milliseconds)
+//  - Firestore Timestamp
+const toDayKey = (v) => {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v?.toDate === "function") v = v.toDate();
+  else if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v)) return v.slice(0, 10);
+  else if (/^\d+$/.test(String(v))) {
+    const n = Number(v);
+    v = new Date(n < 1e12 ? n * 1000 : n);
+  } else v = new Date(v);
+
+  if (!(v instanceof Date) || isNaN(v)) return null;
+  const p = (x) => String(x).padStart(2, "0");
+  return `${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())}`;
+};
+
+const paymentStatus = (row) => {
+  const bill = toNumber(row.amountofBill);
+  const received = toNumber(row.totalIncome) || 0;
+  if (received <= 0) return "not_received";
+  if (bill !== null && received >= bill) return "full";
+  if (bill !== null) return "partial";
+  return "received"; // money received but no bill amount entered
+};
+
+const STATUS_STYLE = {
+  full: "bg-green-100 text-green-800",
+  partial: "bg-amber-100 text-amber-800",
+  received: "bg-green-50 text-green-700",
+  not_received: "",
+};
+
+/* ------------------------------------------------------------------ */
+/* Component                                                           */
+/* ------------------------------------------------------------------ */
+
+export default function ResponsiveTable({ data = [], onDataChanged }) {
   const rowsPerPage = 10;
   const [currentPage, setCurrentPage] = useState(1);
-  const [searchTerm, setSearchTerm] = useState("");
-  const [filteredData, setFilteredData] = useState(data);
- const [isModalOpenClientNew, setIsModalOpenClientNew] = useState(false);
- 
-  // modal for creating the new client id
-const [formclient, setformclient] = useState({
-    created_date:"",
-     valuationFileNo:"",
-    clientOrcompanyName: "",
-   
-    clientAddress: "",
-    clientPhone: "",
-    ownerName: "",
-    ownerAddress: "",
-    ownerPhone: "",
- 
-     latlong:"",
-       fieldchargeCost:"",
-       fmvValue:"",
-       amountofBill:"",
-       latitude:"",
-       longitude:"",
-       property_address:"",
-        plot_no:""
-  });
+  const [filters, setFilters] = useState(EMPTY_FILTERS);
 
-  function clearFormClient(){
-    setformclient({
-      created_date:"",
-      valuationFileNo:"",
-      clientOrcompanyName: "",
-    
-      clientAddress: "",
-      clientPhone: "",
-      ownerName: "",
-      ownerAddress: "",
-      ownerPhone: "",
+  const [isModalOpenClientNew, setIsModalOpenClientNew] = useState(false);
+  const [formclient, setformclient] = useState(EMPTY_CLIENT);
 
-       latlong:"",
-       fieldchargeCost:"",
-       fmvValue:"",
-       amountofBill:"",
-       latitude:"",
-       longitude:"",
+  const [selectedRow, setSelectedRow] = useState(null); // "view" modal
+  const [editFileNo, setEditFileNo] = useState(null); // "edit" modal
 
-       //here is the
-        bankName: "",
-        bankBranch: "",
-        //also property type 
-        propertyType:"",
-        property_address:"",
-        plot_no:""
-    });
+  const setFilter = (key, value) => setFilters((f) => ({ ...f, [key]: value }));
+  const clearFilters = () => setFilters(EMPTY_FILTERS);
+  const closeEdit = useCallback(() => setEditFileNo(null), []);
+
+  /* ---------------- new client ---------------- */
+
+  function clearFormClient() {
+    setformclient(EMPTY_CLIENT);
   }
 
-  async   function saveClientInfo() {
-    try{
-   const valuationDoc = doc(db, "valuation",  formclient.valuationFileNo);
-   await setDoc(valuationDoc, formclient, {merge:true} );
-   alert("Successfully created .Please refresh.")        
-     clearFormClient()
+  async function saveClientInfo() {
+    if (!formclient.valuationFileNo.trim()) {
+      alert("Please enter the Valuation File No.");
+      return false;
     }
-    catch(e){
-        alert(e);
+    try {
+      const valuationDoc = doc(db, "valuation", formclient.valuationFileNo.trim());
+      await setDoc(valuationDoc, formclient, { merge: true });
+      alert("Successfully created. Please refresh.");
+      clearFormClient();
+      onDataChanged && onDataChanged();
+      return true;
+    } catch (e) {
+      alert(e);
+      return false;
     }
+  }
 
-    
-}
-
-   const handleSubmitNewClient =  async(e) =>{
+  const handleSubmitNewClient = async (e) => {
     e.preventDefault();
-    
-    
-  
-    // 🚀 you can call API here
-   await saveClientInfo();
-    // await axios.post("/api/clients", formclient)
-     
-    setIsModalOpen(false); // close modal after saving
-    
+    const ok = await saveClientInfo();
+    if (ok) setIsModalOpenClientNew(false);
   };
 
+  /* ---------------- filtering ---------------- */
 
-// modal for creating new client id end
-  /// here is the function for modal
-  const [isModalOpen, setIsModalOpen] = React.useState(false);
-  const [selectedRow, setSelectedRow] = React.useState(null);
+  const filteredData = useMemo(() => {
+    const term = filters.search.trim().toLowerCase();
+    const min = toNumber(filters.minReceived);
+    const max = toNumber(filters.maxReceived);
 
-  const handleOpenModal = (row) => {
-    setSelectedRow(row);
-    setIsModalOpen(true);
-  };
+    return (data || []).filter((row) => {
+      if (term) {
+        const haystack = [row.valuationFileNo, row.clientOrcompanyName, row.ownerName]
+          .map((v) => String(v || "").toLowerCase())
+          .join(" ");
+        if (!haystack.includes(term)) return false;
+      }
 
-  const handleCloseModal = () => {
-    setIsModalOpen(false);
-    setSelectedRow(null);
-  }; 
+      if (filters.from || filters.to) {
+        const day = toDayKey(row[filters.dateField]);
+        if (!day) return false;
+        if (filters.from && day < filters.from) return false;
+        if (filters.to && day > filters.to) return false;
+      }
 
+      if (min !== null || max !== null) {
+        const received = toNumber(row.totalIncome) ?? 0;
+        if (min !== null && received < min) return false;
+        if (max !== null && received > max) return false;
+      }
 
+      if (filters.payment !== "all") {
+        const s = paymentStatus(row);
+        if (filters.payment === "any" ? s === "not_received" : s !== filters.payment) return false;
+      }
 
-  // Handle search
-  const handleSearch = () => {
-   const term = searchTerm.toLowerCase();
-  const filtered = data.filter((row) =>
-    row.valuationFileNo?.toLowerCase().includes(term) ||
-    row.clientOrcompanyName?.toLowerCase().includes(term)
-  );
-  setFilteredData(filtered);
-  setCurrentPage(1);
-  
-  };
+      return true;
+    });
+  }, [data, filters]);
 
-  const handlenNew=()=>{
-    alert("hellow")
-  }
+  const totals = useMemo(() => {
+    let bill = 0;
+    let received = 0;
+    filteredData.forEach((r) => {
+      bill += toNumber(r.amountofBill) || 0;
+      received += toNumber(r.totalIncome) || 0;
+    });
+    return { bill, received, due: bill - received };
+  }, [filteredData]);
 
-  // Pagination
-  const totalPages = Math.ceil(filteredData.length / rowsPerPage);
+  const activeFilterCount = Object.keys(EMPTY_FILTERS).filter(
+    (k) => k !== "dateField" && filters[k] !== EMPTY_FILTERS[k]
+  ).length;
+
+  // go back to page 1 whenever the filters change
+  useEffect(() => setCurrentPage(1), [filters]);
+
+  /* ---------------- pagination ---------------- */
+
+  const totalPages = Math.max(1, Math.ceil(filteredData.length / rowsPerPage));
   const currentData = filteredData.slice(
     (currentPage - 1) * rowsPerPage,
     currentPage * rowsPerPage
   );
 
-  async function handleExportJson(){
+  /* ---------------- excel export (exports what is filtered) ---------------- */
+
+  async function handleExportExcel() {
     try {
-    const workbook = new ExcelJS.Workbook();
-    const worksheet = workbook.addWorksheet("Valuations");
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet("Valuations");
 
-    // Define columns (based on your Firestore fields)
-    worksheet.columns = [
-      { header: "Valuation File No", key: "valuationFileNo", width: 20 },
-      { header: "Client Name", key: "clientOrcompanyName", width: 25 },
-      { header: "Client Address", key: "clientAddress", width: 30 },
-      { header: "Client Phone", key: "clientPhone", width: 18 },
-      { header: "Owner Name", key: "ownerName", width: 20 },
-      { header: "Owner Address", key: "ownerAddress", width: 30 },
-      { header: "Owner Phone", key: "ownerPhone", width: 18 },
-      { header: "Bank Name", key: "bankName", width: 30 },
-      { header: "Bank Branch", key: "bankBranch", width: 25 },
-      
-      { header: "Property Type", key: "propertyType", width: 15 },
-      { header: "Property Address", key: "property_address", width: 15 },
-      { header: "Plot No", key: "plot_no", width: 15 },
-      { header: "LatLong", key: "latlong", width: 15 },
-      { header: "Lat", key: "latitude", width: 15 },
-      { header: "Long", key: "longitude", width: 15 },
-      { header: "FMV Value", key: "fmvValue", width: 15 },
-      { header: "Current State", key: "curentState", width: 15 },
-      { header: "Maker", key: "initmaker", width: 25 },
-      { header: "Checker", key: "initchecker", width: 25 },
-      { header: "Init Submit Date", key: "initSubmitDate", width: 18 },
-      { header: "Created Date", key: "created_date", width: 20 }
-    ];
+      worksheet.columns = [
+        { header: "Valuation File No", key: "valuationFileNo", width: 20 },
+        { header: "Client Name", key: "clientOrcompanyName", width: 25 },
+        { header: "Client Address", key: "clientAddress", width: 30 },
+        { header: "Client Phone", key: "clientPhone", width: 18 },
+        { header: "Owner Name", key: "ownerName", width: 20 },
+        { header: "Owner Address", key: "ownerAddress", width: 30 },
+        { header: "Owner Phone", key: "ownerPhone", width: 18 },
+        { header: "Bank Name", key: "bankName", width: 30 },
+        { header: "Bank Branch", key: "bankBranch", width: 25 },
+        { header: "Property Type", key: "propertyType", width: 15 },
+        { header: "Property Address", key: "property_address", width: 25 },
+        { header: "Plot No", key: "plot_no", width: 15 },
+        { header: "LatLong", key: "latlong", width: 15 },
+        { header: "Lat", key: "latitude", width: 15 },
+        { header: "Long", key: "longitude", width: 15 },
+        { header: "FMV Value", key: "fmvValue", width: 15 },
+        { header: "Bill Amount", key: "amountofBill", width: 15 },
+        { header: "Received Amount", key: "totalIncome", width: 18 },
+        { header: "Due Amount", key: "due", width: 15 },
+        { header: "Book Making Date", key: "bookCloseDate", width: 18 },
+        { header: "Current State", key: "curentState", width: 15 },
+        { header: "Maker", key: "initmaker", width: 25 },
+        { header: "Checker", key: "initchecker", width: 25 },
+        { header: "Init Submit Date", key: "initSubmitDate", width: 18 },
+        { header: "Created Date", key: "created_date", width: 20 },
+      ];
 
-    // Style header row
-    worksheet.getRow(1).eachCell((cell) => {
-      cell.font = { bold: true };
-      cell.alignment = { vertical: "middle", horizontal: "center" };
-    });
-
-    // Add rows from Firestore data
-    data.forEach((item) => {
-      worksheet.addRow({
-        valuationFileNo: item.valuationFileNo || "",
-        clientOrcompanyName: item.clientOrcompanyName || "",
-        clientAddress: item.clientAddress || "",
-        clientPhone: item.clientPhone || "",
-        ownerName: item.ownerName || "",
-        ownerAddress: item.ownerAddress || "",
-        ownerPhone: item.ownerPhone || "",
-        bankName: item.bankName || "",
-        bankBranch: item.bankBranch || "",
-        propertyType: item.propertyType || "",
-        property_address: item.property_address || "",
-        plot_no: item.plot_no || "",
-        latlong: item.latlong || "",
-        latitude: item.latitude || "",
-        longitude: item.longitude || "",
-        fmvValue: item.fmvValue || "",
-        curentState: item.curentState || "",
-        initmaker: item.initmaker || "",
-        initchecker: item.initchecker || "",
-        initSubmitDate: item.initSubmitDate || "",
-        created_date: item.created_date
-          ? new Date(item.created_date).toLocaleDateString()
-          : ""
+      worksheet.getRow(1).eachCell((cell) => {
+        cell.font = { bold: true };
+        cell.alignment = { vertical: "middle", horizontal: "center" };
       });
-    });
 
-    // Generate Excel file
-    const buffer = await workbook.xlsx.writeBuffer();
+      filteredData.forEach((item) => {
+        const bill = toNumber(item.amountofBill);
+        const received = toNumber(item.totalIncome);
+        worksheet.addRow({
+          valuationFileNo: item.valuationFileNo || "",
+          clientOrcompanyName: item.clientOrcompanyName || "",
+          clientAddress: item.clientAddress || "",
+          clientPhone: item.clientPhone || "",
+          ownerName: item.ownerName || "",
+          ownerAddress: item.ownerAddress || "",
+          ownerPhone: item.ownerPhone || "",
+          bankName: item.bankName || "",
+          bankBranch: item.bankBranch || "",
+          propertyType: item.propertyType || "",
+          property_address: item.property_address || "",
+          plot_no: item.plot_no || "",
+          latlong: item.latlong || "",
+          latitude: item.latitude || "",
+          longitude: item.longitude || "",
+          fmvValue: toNumber(item.fmvValue) ?? (item.fmvValue || ""),
+          amountofBill: bill ?? "",
+          totalIncome: received ?? "",
+          due: bill !== null ? bill - (received || 0) : "",
+          bookCloseDate: item.bookCloseDate || "",
+          curentState: item.curentState || "",
+          initmaker: item.initmaker || "",
+          initchecker: item.initchecker || "",
+          initSubmitDate: item.initSubmitDate || "",
+          created_date: toDayKey(item.created_date) || "",
+        });
+      });
 
-    const blob = new Blob([buffer], {
-      type:
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    });
+      const totalRow = worksheet.addRow({
+        valuationFileNo: "TOTAL",
+        amountofBill: totals.bill,
+        totalIncome: totals.received,
+        due: totals.due,
+      });
+      totalRow.font = { bold: true };
 
-    saveAs(blob, "Valuation_Report.xlsx");
-  } catch (error) {
-    console.error("Excel export error:", error);
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      });
+      saveAs(blob, `Valuation_Report_${toDayKey(new Date())}.xlsx`);
+    } catch (error) {
+      console.error("Excel export error:", error);
+    }
   }
-  }
+
+  /* ---------------- styles ---------------- */
+
+  const btn =
+    "px-3 py-1.5 text-sm bg-green-800 text-white rounded-md hover:bg-green-700 whitespace-nowrap";
+  const inputCls =
+    "w-full rounded-md border border-gray-300 px-2 py-1.5 text-sm text-black focus:border-green-700 focus:outline-none focus:ring-1 focus:ring-green-700";
+  const labelCls = "mb-1 block text-xs font-medium text-gray-600";
+  const th = "border text-xs font-semibold uppercase px-2 py-2 whitespace-nowrap text-gray-700";
+  const td = "border text-sm px-2 py-1 whitespace-nowrap";
+  // the first 4 columns stay fixed while scrolling sideways (on tablets and up)
+  const stickyTh = "md:sticky bg-gray-100 z-30";
+  const stickyTd = "md:sticky bg-inherit z-20";
+
+  /* ---------------- render ---------------- */
 
   return (
     <>
-      {/* Search Box */}
-      <div className="mb-4 flex space-x-2">
-        <input
-          type="text"
-          placeholder="Search by Ref or Client Name"
-          value={searchTerm}
-          onChange={(e) => setSearchTerm(e.target.value)}
-          className="border px-1 text-sm py-1 rounded flex-1 text-black"
-        />
-        <button
-          onClick={handleSearch}
-          className="px-1 text-sm py-1 bg-green-800 text-white rounded hover:bg-green-600"
-        >
-          Search
-        </button>
-          <button
-          onClick={() => setIsModalOpenClientNew(true)}
-          className="px-1 text-sm py-1 bg-green-800 text-sm text-white rounded hover:bg-green-600"
-        >
-          Add New
-        </button>
-        
-          <button
-          onClick={() => window.location.reload()}
-          className="px-1 text-sm py-1 bg-green-800 text-white rounded hover:bg-green-600"
-        >
-           Refresh
-        </button>
+      {/* Toolbar + filters */}
+      <div className="mb-3 rounded-lg border border-gray-200 bg-white p-3 text-black shadow-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            placeholder="Search by Ref, Client or Owner name"
+            value={filters.search}
+            onChange={(e) => setFilter("search", e.target.value)}
+            className={`${inputCls} min-w-[200px] flex-1`}
+          />
+          <button onClick={() => setIsModalOpenClientNew(true)} className={btn}>
+            Add New
+          </button>
+          <button onClick={() => (onDataChanged ? onDataChanged() : window.location.reload())} className={btn}>
+            Refresh
+          </button>
+          <button onClick={handleExportExcel} className={btn}>
+            Excel
+          </button>
+        </div>
 
-         <button
-          onClick={() => handleExportJson()}
-          className="px-1 text-sm py-1 bg-green-800 text-white rounded hover:bg-green-600"
-        >
-           Excel
-        </button>
+        <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-7">
+          <div>
+            <label className={labelCls}>Filter date by</label>
+            <select
+              value={filters.dateField}
+              onChange={(e) => setFilter("dateField", e.target.value)}
+              className={inputCls}
+            >
+              {DATE_FIELDS.map((d) => (
+                <option key={d.value} value={d.value}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className={labelCls}>From</label>
+            <input
+              type="date"
+              value={filters.from}
+              onChange={(e) => setFilter("from", e.target.value)}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>To</label>
+            <input
+              type="date"
+              value={filters.to}
+              onChange={(e) => setFilter("to", e.target.value)}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>Received amount min</label>
+            <input
+              type="number"
+              min="0"
+              placeholder="0"
+              value={filters.minReceived}
+              onChange={(e) => setFilter("minReceived", e.target.value)}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>Received amount max</label>
+            <input
+              type="number"
+              min="0"
+              placeholder="Any"
+              value={filters.maxReceived}
+              onChange={(e) => setFilter("maxReceived", e.target.value)}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>Payment status</label>
+            <select
+              value={filters.payment}
+              onChange={(e) => setFilter("payment", e.target.value)}
+              className={inputCls}
+            >
+              {PAYMENT_OPTIONS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="flex items-end">
+            <button
+              onClick={clearFilters}
+              disabled={activeFilterCount === 0}
+              className="w-full rounded-md border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Clear filters{activeFilterCount ? ` (${activeFilterCount})` : ""}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Summary of what is currently shown */}
+      <div className="mb-3 grid grid-cols-2 gap-2 text-black md:grid-cols-4">
+        {[
+          { label: "Files", value: `${filteredData.length} of ${data.length}` },
+          { label: "Total Bill Amount", value: totals.bill.toLocaleString("en-IN") },
+          { label: "Total Received", value: totals.received.toLocaleString("en-IN") },
+          { label: "Due", value: totals.due.toLocaleString("en-IN") },
+        ].map((s) => (
+          <div key={s.label} className="rounded-lg border border-gray-200 bg-white px-3 py-2 shadow-sm">
+            <p className="text-xs text-gray-500">{s.label}</p>
+            <p className="text-base font-semibold">{s.value}</p>
+          </div>
+        ))}
       </div>
 
       <div className="overflow-x-auto text-black">
+        <table className="min-w-full border border-gray-200">
+          <thead className="bg-gray-100">
+            <tr>
+              <th className={`${th} ${stickyTh} left-0 w-[3rem] min-w-[3rem]`}>VIEW</th>
+              <th className={`${th} ${stickyTh} left-[3rem] w-[4.5rem] min-w-[4.5rem]`}>EDIT</th>
+              <th className={`${th} ${stickyTh} left-[7.5rem] w-[9rem] min-w-[9rem]`}>REF</th>
+              <th className={`${th} ${stickyTh} left-[16.5rem] w-[12rem] min-w-[12rem]`}>CLIENT NAME</th>
 
+              <th className={th}>BOOK MAKING DATE</th>
+              <th className={th}>BILL AMT</th>
+              <th className={th}>RECEIVED AMT</th>
+              <th className={th}>ADDRESS</th>
+              <th className={th}>FIELD COST</th>
+              <th className={th}>FMV VALUE</th>
+              <th className={th}>OWNER NAME</th>
+              <th className={th}>OWNER ADDRESS</th>
+              <th className={th}>OWNER PHONE</th>
+              <th className={th}>PRO-TYPE</th>
+              <th className={th}>FILES</th>
+              <th className={th}>BANK NAME</th>
+              <th className={th}>BANK BRANCH</th>
+              <th className={th}>LATLONG</th>
+              <th className={th}>Lat</th>
+              <th className={th}>Long</th>
+              <th className={th}>CREATED</th>
+            </tr>
+          </thead>
 
-        
-       <table className="min-w-full border border-gray-200">
-  <thead className="bg-gray-100">
-    <tr>
-      {/* 1st column */}
-      <th className="sticky left-0 bg-gray-100 border text-sm px-1 py-1 whitespace-nowrap w-20 z-30">
-        VIEW
-      </th>
-      {/* 2nd column */}
-      <th className="sticky left-20 bg-gray-100 border text-sm px-1 py-1 whitespace-nowrap w-36 z-30">
-        REF
-      </th>
-      {/* 3rd column */}
-      <th className="sticky left-[11rem] bg-gray-100 border text-sm px-1 py-1 whitespace-nowrap w-48 z-30">
-        CLIENT NAME
-      </th>
+          <tbody>
+            {currentData.length === 0 && (
+              <tr>
+                <td colSpan={21} className="px-4 py-8 text-center text-sm text-gray-500">
+                  No files match these filters.
+                </td>
+              </tr>
+            )}
 
-      {/* Remaining */}
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">ADDRESS</th>
+            {currentData.map((row, index) => {
+              const status = paymentStatus(row);
+              return (
+                <tr
+                  key={row.id || row.valuationFileNo}
+                  className={
+                    index % 2 === 0 ? "bg-white hover:bg-green-100" : "bg-gray-50 hover:bg-green-100"
+                  }
+                >
+                  <td
+                    onClick={() => setSelectedRow(row)}
+                    title="View details"
+                    className={`${td} ${stickyTd} left-0 w-[3rem] min-w-[3rem] cursor-pointer text-green-800 hover:text-green-900`}
+                  >
+                    <HiEye size={20} />
+                  </td>
 
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">FIELD COST</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">FMV VALUE</th>
-      {/* <th className="border text-sm px-1 py-1 whitespace-nowrap">BOOK VALUE</th> */}
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">BILL AMT</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">RECEIVED AMT</th>
+                  <td className={`${td} ${stickyTd} left-[3rem] w-[4.5rem] min-w-[4.5rem]`}>
+                    <button
+                      onClick={() => setEditFileNo(row.valuationFileNo)}
+                      className="inline-flex items-center gap-1 rounded-md bg-green-700 px-2 py-0.5 text-xs font-medium text-white hover:bg-green-800"
+                    >
+                      <HiPencilAlt className="h-4 w-4" />
+                      Edit
+                    </button>
+                  </td>
 
+                  <td className={`${td} ${stickyTd} left-[7.5rem] w-[9rem] min-w-[9rem] font-medium`}>
+                    {row.valuationFileNo}
+                  </td>
 
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">OWNER NAME</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">OWNER ADDRESS</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">OWNER PHONE</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">PRO-TYPE</th>
+                  <td className={`${td} ${stickyTd} left-[16.5rem] w-[12rem] min-w-[12rem]`}>
+                    {row.clientOrcompanyName}
+                  </td>
 
-    
-
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">FILES</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">BANK NAME</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">BANK BRANCH</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">LATLONG</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">Lat</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">Long</th>
-      <th className="border text-sm px-1 py-1 whitespace-nowrap">EDIT</th>
-    </tr>
-  </thead>
-
-  <tbody>
-    {currentData.map((row, index) => (
-      <tr
-        key={row.id}
-        className={
-          index % 2 === 0
-            ? "bg-white hover:bg-green-200"
-            : "bg-gray-50 hover:bg-gray-100"
-        }
-      >
-        {/* 1st column */}
-        <td
-          onClick={() => handleOpenModal(row)}
-          className="sticky left-0 bg-gray-100 border text-sm px-1 py-1 w-20 z-30 cursor-pointer text-green-800 hover:text-green-900"
-        >
-          <HiEye size={22} />
-        </td>
-
-        {/* 2nd column */}
-        <td className="sticky left-20 bg-gray-100 border text-sm px-1 py-1 min-w-[150px] z-30">
-          {row.valuationFileNo}
-        </td>
-
-        {/* 3rd column */}
-        <td className="sticky left-[11rem] bg-gray-100 border text-sm px-1 py-1 w-48 z-30 whitespace-nowrap">
-          {row.clientOrcompanyName}
-        </td>
-
-        {/* Remaining columns */}
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.clientAddress}</td>
-
-
-       <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.fieldchargeCost}</td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.fmvValue}</td>
-        {/* <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.bookValue}</td> */}
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.amountofBill}</td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.totalIncome}</td>
-
-
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.ownerName}</td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap  ">{row.ownerAddress}</td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.ownerPhone}</td>
-    
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.propertyType}</td>
-
- 
-
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">
-          {row.files?.map((val, i) => (
-            <a
-              key={i}
-              href={val.fileUrl}
-              className="text-blue-800 font-semibold hover:bg-slate-400"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              {val.fileType}{" "}
-            </a>
-          ))}
-        </td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.bankName}</td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.bankBranch}</td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.latlong}</td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.latitude}</td>
-        <td className="border text-sm px-1 py-1 whitespace-nowrap">{row.longitude}</td>
-        <td className="border text-sm px-1 py-1 text-blue-800 whitespace-nowrap">
-          <Link to={`/new/valuation/${row.valuationFileNo}`}>Edit</Link>
-        </td>
-      </tr>
-    ))}
-  </tbody>
-</table>
-
+                  <td className={td}>{row.bookCloseDate}</td>
+                  <td className={`${td} text-right`}>{formatAmount(row.amountofBill)}</td>
+                  <td className={`${td} text-right`}>
+                    {row.totalIncome ? (
+                      <span className={`rounded px-1.5 py-0.5 ${STATUS_STYLE[status]}`}>
+                        {formatAmount(row.totalIncome)}
+                      </span>
+                    ) : (
+                      ""
+                    )}
+                  </td>
+                  <td className={td}>{row.clientAddress}</td>
+                  <td className={`${td} text-right`}>{formatAmount(row.fieldchargeCost)}</td>
+                  <td className={`${td} text-right`}>{formatAmount(row.fmvValue)}</td>
+                  <td className={td}>{row.ownerName}</td>
+                  <td className={td}>{row.ownerAddress}</td>
+                  <td className={td}>{row.ownerPhone}</td>
+                  <td className={td}>{row.propertyType}</td>
+                  <td className={td}>
+                    {row.files?.map((val, i) => (
+                      <a
+                        key={i}
+                        href={val.fileUrl}
+                        className="mr-1 font-semibold text-blue-800 hover:underline"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {val.fileType}
+                      </a>
+                    ))}
+                  </td>
+                  <td className={td}>{row.bankName}</td>
+                  <td className={td}>{row.bankBranch}</td>
+                  <td className={td}>{row.latlong}</td>
+                  <td className={td}>{row.latitude}</td>
+                  <td className={td}>{row.longitude}</td>
+                  <td className={td}>{toDayKey(row.created_date) || ""}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
 
-
-
-    {/* modal for creating new client id  */}
-     <ClientAddModal
+      {/* New client modal */}
+      <ClientAddModal
         isOpen={isModalOpenClientNew}
-        onClose={() => { setIsModalOpenClientNew(false) ; clearFormClient()}}
+        onClose={() => {
+          setIsModalOpenClientNew(false);
+          clearFormClient();
+        }}
         formclient={formclient}
         setformclient={setformclient}
         onSubmit={handleSubmitNewClient}
       />
-    
-      {/* modal for the displaying */}
-   {/* Modal for details */}
-      <Modal
-        isOpen={!!selectedRow}
-        onClose={() => setSelectedRow(null)}
-        title="Reference Details"
-      >
+
+      {/* Edit modal */}
+      <EditValuationModal fileNo={editFileNo} onClose={closeEdit} onSaved={onDataChanged} />
+
+      {/* View details modal */}
+      <Modal isOpen={!!selectedRow} onClose={() => setSelectedRow(null)} title="Reference Details">
         {selectedRow && (
           <div className="space-y-2 text-sm sm:text-base">
             <p><b>Ref:</b> {selectedRow.valuationFileNo}</p>
             <p><b>Client:</b> {selectedRow.clientOrcompanyName}</p>
-             <p><b>Client Add:</b> {selectedRow.clientAddress}</p>
+            <p><b>Client Add:</b> {selectedRow.clientAddress}</p>
             <p><b>Client Phn:</b> {selectedRow.clientPhone}</p>
 
             <p><b>Owner Name:</b> {selectedRow.ownerName}</p>
@@ -408,48 +588,54 @@ const [formclient, setformclient] = useState({
             <p><b>Lat Long:</b> {selectedRow.latlong}</p>
             <p><b>Bank:</b> {selectedRow.bankName}</p>
             <p><b>Branch:</b> {selectedRow.bankBranch}</p>
-            
+
             <p><b>Property Address:</b> {selectedRow.property_address}</p>
             <p><b>Plot No:</b> {selectedRow.plot_no}</p>
             <p><b>Field Charge:</b> {selectedRow.fieldchargeCost}</p>
             <p><b>FMV Value:</b> {selectedRow.fmvValue}</p>
-            <p><b>BILL AMT:</b> {selectedRow.amountofBill}</p>
-            <p><b>Received AMT:</b> {selectedRow.totalIncome}</p>
+            <p><b>Bill Amount:</b> {selectedRow.amountofBill}</p>
+            <p><b>Received Amount:</b> {selectedRow.totalIncome}</p>
+            <p><b>Book Making Date:</b> {selectedRow.bookCloseDate}</p>
 
-
-             <p><b>Remarks:</b> {selectedRow.closeRemarks}</p>
-              <p><b>Files:</b> {selectedRow.files &&
-                    selectedRow.files.map((val, index) => (
-                      <a
-                        key={index}
-                        href={val.fileUrl}
-                        className="text-blue-800 font-semibold hover:bg-slate-400"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        {val.fileType}{" "}
-                      </a>
-                    ))}</p>
+            <p><b>Remarks:</b> {selectedRow.closeRemarks}</p>
+            <p>
+              <b>Files:</b>{" "}
+              {selectedRow.files?.map((val, i) => (
+                <a
+                  key={i}
+                  href={val.fileUrl}
+                  className="mr-1 font-semibold text-blue-800 hover:underline"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {val.fileType}
+                </a>
+              ))}
+            </p>
 
             <p><b>File Maker:</b> {selectedRow.initmaker}</p>
             <p><b>File Checker:</b> {selectedRow.initchecker}</p>
-
             <p><b>2 Page Maker:</b> {selectedRow.twopageMaker}</p>
-            <p><b>2 Page Checker:</b> {selectedRow.initchecker}</p>
 
-            
-        
-            {/* You can add more fields here */}
+            <button
+              onClick={() => {
+                const fileNo = selectedRow.valuationFileNo;
+                setSelectedRow(null);
+                setEditFileNo(fileNo);
+              }}
+              className="mt-3 inline-flex items-center gap-1 rounded-md bg-green-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-green-800"
+            >
+              <HiPencilAlt className="h-4 w-4" /> Edit this file
+            </button>
           </div>
         )}
-     
       </Modal>
 
       {/* Pagination */}
-      <div className="flex justify-center mt-4 space-x-2 flex-wrap text-black">
+      <div className="mt-4 flex flex-wrap justify-center space-x-2 text-black">
         <button
           onClick={() => setCurrentPage((prev) => Math.max(prev - 1, 1))}
-          className="px-3 py-1 border rounded hover:bg-gray-200"
+          className="rounded border px-3 py-1 hover:bg-gray-200"
         >
           Prev
         </button>
@@ -457,19 +643,12 @@ const [formclient, setformclient] = useState({
           const maxButtons = 5;
           let start = Math.max(currentPage - 2, 1);
           let end = Math.min(start + maxButtons - 1, totalPages);
-
-          if (end - start + 1 < maxButtons) {
-            start = Math.max(end - maxButtons + 1, 1);
-          }
+          if (end - start + 1 < maxButtons) start = Math.max(end - maxButtons + 1, 1);
 
           const pages = [];
-          if (start > 1) pages.push("1");
+          if (start > 1) pages.push(1);
           if (start > 2) pages.push("...");
-
-          for (let i = start; i <= end; i++) {
-            pages.push(i);
-          }
-
+          for (let i = start; i <= end; i++) pages.push(i);
           if (end < totalPages - 1) pages.push("...");
           if (end < totalPages) pages.push(totalPages);
 
@@ -477,8 +656,8 @@ const [formclient, setformclient] = useState({
             <button
               key={index}
               onClick={() => typeof page === "number" && setCurrentPage(page)}
-              className={`px-3 py-1 border rounded hover:bg-gray-200 ${
-                currentPage === page ? "bg-green-800 text-white" : ""
+              className={`rounded border px-3 py-1 hover:bg-gray-200 ${
+                currentPage === page ? "bg-green-800 text-white hover:bg-green-700" : ""
               }`}
               disabled={page === "..."}
             >
@@ -488,7 +667,7 @@ const [formclient, setformclient] = useState({
         })()}
         <button
           onClick={() => setCurrentPage((prev) => Math.min(prev + 1, totalPages))}
-          className="px-3 py-1 border rounded hover:bg-gray-200"
+          className="rounded border px-3 py-1 hover:bg-gray-200"
         >
           Next
         </button>
