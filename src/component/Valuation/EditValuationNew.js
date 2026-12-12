@@ -1,44 +1,174 @@
-import React, { useEffect } from "react";
-import { useParams } from "react-router-dom";
-import { useState, } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { useParams, Link } from "react-router-dom";
 import swal from "sweetalert";
-
-import { where, limit, query } from "firebase/firestore";
-import { db } from "../../firebase/Firebase";
-import { setDoc } from 'firebase/firestore';
-import { doc, deleteDoc } from "firebase/firestore";
+import {
+  doc,
+  getDoc,
+  getDocs,
+  setDoc,
+  updateDoc,
+  collection,
+  query,
+  where,
+  limit,
+} from "firebase/firestore";
+import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
+import { db, storage } from "../../firebase/Firebase";
 import { UserAuth } from "../../context/AuthContext";
-import { getDoc, getDocs, collection } from "firebase/firestore";
-import { useRef } from "react";
-import { uploadBytesResumable } from "firebase/storage";
-import { storage } from "../../firebase/Firebase";
-import { getDownloadURL } from "firebase/storage";
-import { ref } from "firebase/storage";
-import { updateDoc } from "firebase/firestore";
-import { Link } from "react-router-dom";
+import {
+  HiX,
+  HiArrowLeft,
+  HiUser,
+  HiLocationMarker,
+  HiPaperClip,
+  HiCurrencyRupee,
+  HiChatAlt2,
+  HiLockClosed,
+} from "react-icons/hi";
 
-import { HiTrash } from "react-icons/hi";
+/* ------------------------------------------------------------------ */
+/* Small UI pieces (kept outside the component so inputs keep focus)   */
+/* ------------------------------------------------------------------ */
 
-export default function EditValuationNew() {
-  let listofUrls = [];
-  const { id } = useParams();
+const inputCls =
+  "w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm " +
+  "focus:border-green-600 focus:outline-none focus:ring-2 focus:ring-green-600/30 " +
+  "disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-500";
+
+const btnPrimary =
+  "rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-green-800 disabled:opacity-50";
+const btnVerify =
+  "rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-blue-700";
+
+function Field({ label, children, className = "" }) {
+  return (
+    <label className={`block ${className}`}>
+      <span className="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-500">
+        {label}
+      </span>
+      {children}
+    </label>
+  );
+}
+
+function TextInput(props) {
+  return <input type="text" {...props} className={inputCls} />;
+}
+
+function SelectInput({ options, placeholder = "Choose One", ...props }) {
+  return (
+    <select {...props} className={inputCls}>
+      <option value={placeholder}>{placeholder}</option>
+      {options.map((o, i) => (
+        <option key={i} value={o}>
+          {o}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function StatusBadge({ status }) {
+  if (status === "verified")
+    return <span className="rounded-full bg-green-100 px-2.5 py-0.5 text-xs font-medium text-green-800">Verified</span>;
+  if (status && status.endsWith("unverified"))
+    return <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800">Waiting for verification</span>;
+  return <span className="rounded-full bg-gray-100 px-2.5 py-0.5 text-xs font-medium text-gray-600">Not submitted</span>;
+}
+
+function MakerChecker({ maker, checker }) {
+  return (
+    <p className="text-xs text-gray-500">
+      Maker: <span className="font-medium text-gray-700">{maker || "—"}</span>
+      <span className="mx-2">·</span>
+      Checker: <span className="font-medium text-gray-700">{checker || "—"}</span>
+    </p>
+  );
+}
+
+// Same maker/checker rules as before:
+// closed -> nothing to do; pending + I made it -> wait; pending + someone else made it -> Verify; otherwise -> Save
+function ActionArea({ isClosed, status, pendingValue, maker, userEmail, onSave, onVerify }) {
+  if (isClosed)
+    return (
+      <span className="inline-flex items-center gap-1 text-xs font-medium text-gray-500">
+        <HiLockClosed className="h-4 w-4" /> File closed
+      </span>
+    );
+  if (status === pendingValue && maker === userEmail)
+    return <span className="text-xs font-medium text-amber-700">Please ask another user to verify</span>;
+  if (status === pendingValue)
+    return (
+      <button onClick={onVerify} className={btnVerify}>
+        Verify
+      </button>
+    );
+  return (
+    <button onClick={onSave} className={btnPrimary}>
+      Save changes
+    </button>
+  );
+}
+
+function Section({ icon: Icon, title, status, children, footer }) {
+  return (
+    <section className="rounded-xl border border-gray-200 bg-white shadow-sm">
+      <header className="flex items-center justify-between gap-3 border-b border-gray-100 px-5 py-3">
+        <div className="flex items-center gap-2">
+          {Icon && <Icon className="h-5 w-5 text-green-700" />}
+          <h2 className="text-sm font-semibold text-gray-800">{title}</h2>
+        </div>
+        {status !== undefined && <StatusBadge status={status} />}
+      </header>
+      <div className="p-5">{children}</div>
+      {footer && (
+        <footer className="flex flex-wrap items-center justify-between gap-3 rounded-b-xl border-t border-gray-100 bg-gray-50 px-5 py-3">
+          {footer}
+        </footer>
+      )}
+    </section>
+  );
+}
+
+const num = (v) => {
+  if (v === undefined || v === null || v === "") return null;
+  const n = Number(String(v).replace(/,/g, ""));
+  return isNaN(n) ? null : n;
+};
+
+const PROPERTY_TYPES = ["Land", "Building", "Others", "Vehicle", "Property", "Land&Building"];
+const FILE_TYPES = ["Lalpurja", "Naksa", "TwoPage", "Book", "Other"];
+
+/* ------------------------------------------------------------------ */
+/* Main component                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Works two ways:
+ *  - as a page:  <Route path="/new/valuation/:id" element={<EditValuationNew />} />
+ *  - in a modal: <EditValuationNew fileNo="ABC-123" isModal onClose={...} onSaved={...} />
+ */
+export default function EditValuationNew({ fileNo, isModal = false, onClose, onSaved }) {
+  const { id: routeId } = useParams();
+  const id = fileNo || routeId;
   const { user } = UserAuth();
-  const branchRef = useRef(null);
-  const bankRef = useRef(null);
-  const [currentBank, setCurrentBank] = useState();
-  const [bankList, setBanklist] = useState(['Select One']);
-  const [branchList, setBranchList] = useState(['Select One']);
-  const [allBankListLongTerm, setAllBankListLongTerm] = useState([]);
-  const [currentBranch, setCurrentBranch] = useState();
-   
-  const propertyTypes = ['Land', 'Building', 'Others', 'Vehicle','Property', 'Land&Building'];
-  const [currentPropertyType, setCurrentPropertyType] = useState();
+
   const inputRef = useRef(null);
-  const selectRef = useRef(null);
-  const [currentFileType, setCurrentFileType] = useState("");
+
+  const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
+
+  const [currentBank, setCurrentBank] = useState("Choose One");
+  const [bankList, setBanklist] = useState([]);
+  const [branchList, setBranchList] = useState([]);
+  const [allBankListLongTerm, setAllBankListLongTerm] = useState([]);
+  const [currentBranch, setCurrentBranch] = useState("Choose One");
+  const [currentPropertyType, setCurrentPropertyType] = useState("Choose One");
+
+  const [currentFileType, setCurrentFileType] = useState("Select One");
   const [valuationFiles, setValuationFiles] = useState([]);
   const [allfileTypeAndUrl, setAllFileTypeAndUrl] = useState([]);
-  const selectedValFileNoForStorageRef = useRef(null);
+  const [uploadProgress, setUploadProgress] = useState(null);
 
   const [formclient, setformclient] = useState({
     valuationFileNo: "",
@@ -48,13 +178,9 @@ export default function EditValuationNew() {
     ownerName: "",
     ownerAddress: "",
     ownerPhone: "",
-
     clientMaker: "",
     clientChecker: "",
-    clientUpdateStatus: ""
-
-
-
+    clientUpdateStatus: "",
   });
 
   const [formOther, setFormOther] = useState({
@@ -63,14 +189,13 @@ export default function EditValuationNew() {
     bankBranch: "",
     fieldchargeCost: "",
     latlong: "",
-    latitude:"",
-    longitude:"",
-    property_address:"",
-        plot_no:"",
-
+    latitude: "",
+    longitude: "",
+    property_address: "",
+    plot_no: "",
     otherMaker: "",
     otherChecker: "",
-    otherUpdateStatus: ""
+    otherUpdateStatus: "",
   });
 
   const [formCost, setFormCost] = useState({
@@ -84,339 +209,144 @@ export default function EditValuationNew() {
     bookCloseDate: "",
     costMaker: "",
     costChecker: "",
-    costUpdateStatus: ""
-
-
+    costUpdateStatus: "",
   });
 
   const [formClose, setFormClose] = useState({
     closeRemarks: "",
     closeMaker: "",
     closeChecker: "",
-    closeUpdateStatus: ""
-
-
+    closeUpdateStatus: "",
   });
 
-  const [form, setform] = useState(
-    {
+  const isClosed = formClose.closeUpdateStatus === "verified";
+  const userEmail = user?.email;
 
-      valuationFileNo: "",
-      clientOrcompanyName: "",
-      clientAddress: "",
-      clientPhone: "",
-      ownerName: "",
-      ownerAddress: "",
-      ownerPhone: "",
-      propertyType: "",
-      bankName: "",
-      bankBranch: "",
-      fieldchargeCost: "",
-      latlong: "",
+  /* ---------------- load ---------------- */
 
-
-      curentState: "0",
-
-      maker: "",
-      checker: "",
-
-
-      initSubmitDate: "",
-      initmaker: "",
-      initchecker: "",
-
-
-
-      twoPageMakingDate: "",
-      fmvValue: "",
-      twopageMaker: "",
-      twoPageRemarks: "",
-
-
-      bookCloseDate: "",
-
-      amountofBill: "",
-      closeMaker: "",
-      closeRemarks: "",
-
-
-      files: []
-
-    });
-
-  /////////////////////////////
   useEffect(() => {
-    document.title = id;
+    if (!id) return;
+    if (!isModal) document.title = id;
     getAllBankInformation();
-    checkAuthorizeUser();
-  }, []);
+    load_detail_of_val_fileNo();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
 
-  /////////////////////////////  GET  ALL THE BANKING INFORMATION ///////////////////////
   async function getAllBankInformation() {
     try {
-      const bankref = collection(db, "bankdetail");
-      const querySnapshot = await getDocs(bankref);
-
-      setAllBankListLongTerm([]);
-
-
-      let tempdata = [];
-      let _bankList = [];
-      console.log(querySnapshot.docs.length);
-      if (querySnapshot.docs.length >= 1) {
-        querySnapshot.forEach((doc) => {
-          tempdata.push(doc.data())
-          let bankId = doc.data()['bankId'];
-          let bankName = doc.data()['bankName'];
-          _bankList.push(bankName);
-
-          // const docData=    { value: bankId,  label: bankName };
-          // tempCollDocData.push(docData);       
-        }
-        );
-        //setListFIleNoSuggestion(tempCollDocData);
-        let newTempData = tempdata.reverse();
-
-        setBanklist(_bankList);
-        setAllBankListLongTerm(newTempData);
-
-
-      }
-
-    }
-    catch (e) {
-      swal(e);
-    }
-  }
-
-  /////////////////////check the authorized user
-  async function checkAuthorizeUser() {
-
-
-    try {
-      var x = await load_detail_of_val_fileNo();
-      if (!user.email) {
-
-        return;
-      } else {
-
-        if (check_role_with_user(user.email) == "true") {
-
-          if (x = "not_exist") {
-            //redfirec to home
-            //   alert("id not exist");
-          } else {
-
-
-          }
-          ;
-        }
-      }
-
+      const querySnapshot = await getDocs(collection(db, "bankdetail"));
+      const tempdata = [];
+      const _bankList = [];
+      querySnapshot.forEach((d) => {
+        tempdata.push(d.data());
+        _bankList.push(d.data().bankName);
+      });
+      setBanklist(_bankList);
+      setAllBankListLongTerm(tempdata.reverse());
     } catch (e) {
-      swal(e);
+      swal(String(e));
     }
   }
-  ///// FUNCTION LOAD ALL    
 
   async function load_detail_of_val_fileNo() {
     try {
-      const docRef = doc(db, "valuation", id);
-      const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        var x = docSnap.data();
-
-        setformclient((prevForm) => ({
-          ...prevForm,       // Keep previous values
-          valuationFileNo: x.valuationFileNo,
-
-          clientAddress: x.clientAddress,
-          clientChecker: x.clientChecker,
-          clientMaker: x.clientMaker,
-          clientOrcompanyName: x.clientOrcompanyName,
-
-
-          ownerPhone: x.ownerPhone,
-          ownerName: x.ownerName,
-          ownerAddress: x.ownerAddress,
-          clientUpdateStatus: x.clientUpdateStatus,
-          clientPhone: x.clientPhone
-        }));
-
-
-        setFormOther((prevForm) => ({
-          ...prevForm,       // Keep previous values
-          valuationFileNo: x.valuationFileNo,
-
-          propertyType: x.propertyType,
-          bankName: x.bankName,
-          bankBranch: x.bankBranch,
-          fieldchargeCost: x.fieldchargeCost,
-          latlong: x.latlong,
-           latitude:x.latitude,
-           longitude:x.longitude,
-          otherMaker: x.otherMaker,
-          otherChecker: x.otherChecker,
-          otherUpdateStatus: x.otherUpdateStatus,
-          property_address:x.property_address,
-          plot_no:x.plot_no
-        }));
-
-        // let filsteredObject= allBankListLongTerm.filter((object)=>{
-        //   return  object.bankName=== x.bankName 
-
-        // });
-        // setBranchList(filsteredObject[0].branchList);
-        if (x.propertyType !== undefined) {
-          setCurrentPropertyType(x.propertyType);
-        }
-
-        if (x.bankName !== undefined && x.bankName.trim() !== "") {
-          setCurrentBranchFromBank(x.bankBranch, x.bankName)
-        }
-
-        setFormCost((prevForm) => ({
-          ...prevForm,
-          valuationFileNo: x.valuationFileNo,
-          totalIncome: x.totalIncome === undefined ? "" : x.totalIncome,
-          totalExpense: x.totalExpense === undefined ? "" : x.totalExpense,
-          fmvValue: x.fmvValue === undefined ? "" : x.fmvValue,
-          amountofBill: x.amountofBill === undefined ? "" : x.amountofBill,
-          twopageMaker: x.twopageMaker === undefined ? "" : x.twopageMaker,
-          bookValue: x.bookValue === undefined ? "" : x.bookValue,
-          bookMaker: x.bookMaker === undefined ? "" : x.bookMaker,
-          bookCloseDate: x.bookCloseDate === undefined ? "" : x.bookCloseDate,
-
-          costMaker: x.costMaker === undefined ? "" : x.costMaker,
-          costChecker: x.costChecker === undefined ? "" : x.costChecker,
-          costUpdateStatus: x.costUpdateStatus === undefined ? "" : x.costUpdateStatus,
-        }));
-        /* 
-        now set the close remarks 
-      */
-        setFormClose((prevForm) => ({
-          ...prevForm,
-          valuationFileNo: x.valuationFileNo,
-          closeRemarks: x.closeRemarks === undefined ? "" : x.closeRemarks,
-          closeMaker: x.closeMaker === undefined ? "" : x.closeMaker,
-          closeChecker: x.closeChecker === undefined ? "" : x.closeChecker,
-          closeUpdateStatus: x.closeUpdateStatus === undefined ? "" : x.closeUpdateStatus
-        }));
-        ///code to rettrieve 
-
-        let myarray = [];
-        if (x.files !== undefined) {
-          setAllFileTypeAndUrl(x.files);
-        };
-
-
-
-        return docSnap.data();
+      const docSnap = await getDoc(doc(db, "valuation", id));
+      if (!docSnap.exists()) {
+        setNotFound(true);
+        return "not_exist";
       }
+      const x = docSnap.data();
+      const v = (val) => (val === undefined ? "" : val);
+
+      setformclient((prev) => ({
+        ...prev,
+        valuationFileNo: v(x.valuationFileNo),
+        clientOrcompanyName: v(x.clientOrcompanyName),
+        clientAddress: v(x.clientAddress),
+        clientPhone: v(x.clientPhone),
+        ownerName: v(x.ownerName),
+        ownerAddress: v(x.ownerAddress),
+        ownerPhone: v(x.ownerPhone),
+        clientMaker: v(x.clientMaker),
+        clientChecker: v(x.clientChecker),
+        clientUpdateStatus: v(x.clientUpdateStatus),
+      }));
+
+      setFormOther((prev) => ({
+        ...prev,
+        propertyType: v(x.propertyType),
+        bankName: v(x.bankName),
+        bankBranch: v(x.bankBranch),
+        fieldchargeCost: v(x.fieldchargeCost),
+        latlong: v(x.latlong),
+        latitude: v(x.latitude),
+        longitude: v(x.longitude),
+        property_address: v(x.property_address),
+        plot_no: v(x.plot_no),
+        otherMaker: v(x.otherMaker),
+        otherChecker: v(x.otherChecker),
+        otherUpdateStatus: v(x.otherUpdateStatus),
+      }));
+
+      if (x.propertyType) setCurrentPropertyType(x.propertyType);
+      if (x.bankName && x.bankName.trim() !== "") setCurrentBranchFromBank(x.bankBranch, x.bankName);
+
+      setFormCost((prev) => ({
+        ...prev,
+        totalIncome: v(x.totalIncome),
+        totalExpense: v(x.totalExpense),
+        fmvValue: v(x.fmvValue),
+        amountofBill: v(x.amountofBill),
+        twopageMaker: v(x.twopageMaker),
+        bookValue: v(x.bookValue),
+        bookMaker: v(x.bookMaker),
+        bookCloseDate: v(x.bookCloseDate),
+        costMaker: v(x.costMaker),
+        costChecker: v(x.costChecker),
+        costUpdateStatus: v(x.costUpdateStatus),
+      }));
+
+      setFormClose((prev) => ({
+        ...prev,
+        closeRemarks: v(x.closeRemarks),
+        closeMaker: v(x.closeMaker),
+        closeChecker: v(x.closeChecker),
+        closeUpdateStatus: v(x.closeUpdateStatus),
+      }));
+
+      setAllFileTypeAndUrl(Array.isArray(x.files) ? x.files : []);
+      setNotFound(false);
+      return x;
+    } catch (e) {
+      console.log(e);
       return "not_exist";
-    }
-    catch (e) {
-      console.log(e);
-      return "not_exist"
-      swal(e);
+    } finally {
+      setLoading(false);
     }
   }
 
-  //////////////////////////////////// function set current 
   async function setCurrentBranchFromBank(branchName, bankName) {
-
-
-
-
     try {
-      const brankRef = collection(db, 'bankdetail');
-      const q = query(brankRef, where("bankName", "==", bankName), limit(1));
+      const q = query(collection(db, "bankdetail"), where("bankName", "==", bankName), limit(1));
       const querySnapshot = await getDocs(q);
+      if (querySnapshot.empty) return;
       const data = querySnapshot.docs[0].data();
-
       setCurrentBank(data.bankName);
-      let temp = [];
-      data.branchList && data.branchList.forEach((val) => {
-        temp.push(val);
-      })
-      setBranchList(temp);
-      if (branchName != undefined) {
-        setCurrentBranch(branchName);
-      }
-    }
-    catch (e) {
+      setBranchList(data.branchList ? [...data.branchList] : []);
+      if (branchName) setCurrentBranch(branchName);
+    } catch (e) {
       console.log(e);
-      alert(e);
-    }
-
-    // let filsteredObject= allBankListLongTerm.filter((object)=>{
-    //        return  object.bankName=== bankName 
-
-    //     });
-    //    setBranchList(filsteredObject[0].branchList);
-    //    setCurrentBranch(branchName);
-
-  }
-
-  ///////////////////// cheeck the role of user
-  function check_role_with_user(email) {
-    try {
-      const obj = {
-        totalIncome: "",
-        totalExpense: "",
-        fmvValue: "",
-        amountofBill: "",
-        twopageMaker: "",
-        bookValue: "",
-        bookMaker: "",
-        bookCloseDate: "",
-
-        costMaker: "",
-        costChecker: "",
-        costUpdateStatus: ""
-
-      }
-      return "true";
-    }
-    catch (e) {
-      return "false";
-      swal(e);
     }
   }
 
-  ////////////////////////////////verify client information
-
-  async function verifyClientInfo() {
-    try {
-      const today = new Date();
-      const date = today.toLocaleDateString();
-
-      const valuationDoc = doc(db, "valuation", formclient.valuationFileNo);
-      await setDoc(valuationDoc, { clientUpdateStatus: "verified", clientChecker: user.email, initSubmitDate: date }, { merge: true });
-      swal("Success !!!", "User information updated... Please refresh", "success");
-      load_detail_of_val_fileNo();
-    }
-    catch (e) {
-      swal(e);
-    }
+  // reload this form and tell the parent (table) that data changed
+  function afterSave() {
+    load_detail_of_val_fileNo();
+    onSaved && onSaved();
   }
-  /////////////////////////
-  async function verifyOtherDetail() {
-    try {
-      const today = new Date();
-      const date = today.toLocaleDateString();
 
+  /* ---------------- client section ---------------- */
 
-      const valuationDoc = doc(db, "valuation", formOther.valuationFileNo);
-      await setDoc(valuationDoc, { otherUpdateStatus: "verified", otherChecker: user.email, initSubmitDate: date }, { merge: true });
-      swal("Success !!!", "User information updated... Please refresh", "success");
-      load_detail_of_val_fileNo();
-    }
-    catch (e) {
-      swal(e);
-    }
-  }
-  //////////////////////////
   async function saveClientInfo() {
     try {
       const obj = {
@@ -427,97 +357,117 @@ export default function EditValuationNew() {
         ownerName: formclient.ownerName,
         ownerAddress: formclient.ownerAddress,
         ownerPhone: formclient.ownerPhone,
-
         clientMaker: user.email,
         clientChecker: "",
-        clientUpdateStatus: "client-unverified"
-
+        clientUpdateStatus: "client-unverified",
       };
-      console.log(obj);
-
-
-
-
-      const valuationDoc = doc(db, "valuation", obj.valuationFileNo);
-      await setDoc(valuationDoc, obj, { merge: true });
-      swal("Success !!!", "User information updated... Please refresh", "success");
-      load_detail_of_val_fileNo();
-
+      await setDoc(doc(db, "valuation", id), obj, { merge: true });
+      swal("Success", "Customer details saved. Another user must verify them.", "success");
+      afterSave();
+    } catch (e) {
+      swal(String(e));
     }
-    catch (e) {
-      alert(e);
-    }
-
-
   }
 
-  ///////////// async function save other detail information
+  async function verifyClientInfo() {
+    try {
+      const date = new Date().toLocaleDateString();
+      await setDoc(
+        doc(db, "valuation", id),
+        { clientUpdateStatus: "verified", clientChecker: user.email, initSubmitDate: date },
+        { merge: true }
+      );
+      swal("Verified", "Customer details verified.", "success");
+      afterSave();
+    } catch (e) {
+      swal(String(e));
+    }
+  }
+
+  /* ---------------- other details section ---------------- */
+
   async function saveOtherDetail() {
     try {
-
-
-
-      const x = await swal({
+      const ok = await swal({
         title: "Please confirm your input",
-        text: " LatLong__ " + formOther.latlong + " Bank Name__ " + formOther.bankName + "" + " BrankBranch__ " + formOther.bankBranch + " Field Charge Cost__" + formOther.fieldchargeCost,
+        text:
+          "LatLong: " + formOther.latlong +
+          "\nBank: " + formOther.bankName +
+          "\nBranch: " + formOther.bankBranch +
+          "\nField Charge Cost: " + formOther.fieldchargeCost,
         icon: "warning",
         buttons: true,
         dangerMode: true,
       });
+      if (!ok) return;
 
-
-
-      if (!x) {
-        return;
-      }
-
-
+      const v = (val) => (val === undefined ? "" : val);
       const obj = {
         valuationFileNo: id,
-        propertyType: formOther.propertyType === undefined ? "" : formOther.propertyType,
-        bankName: formOther.bankName === undefined ? "" : formOther.bankName,
-        bankBranch: formOther.bankBranch === undefined ? "" : formOther.bankBranch,
-        fieldchargeCost: formOther.fieldchargeCost === undefined ? "" : formOther.fieldchargeCost,
-        latlong: formOther.latlong === undefined ? "" : formOther.latlong,
-       latitude: formOther.latitude === undefined ? "" : formOther.latitude,
-       longitude: formOther.longitude === undefined ? "" : formOther.longitude,
-       
-        property_address: formOther.property_address === undefined ? "" : formOther.property_address,
-       plot_no: formOther.plot_no === undefined ? "" : formOther.plot_no,
-    
+        propertyType: v(formOther.propertyType),
+        bankName: v(formOther.bankName),
+        bankBranch: v(formOther.bankBranch),
+        fieldchargeCost: v(formOther.fieldchargeCost),
+        latlong: v(formOther.latlong),
+        latitude: v(formOther.latitude),
+        longitude: v(formOther.longitude),
+        property_address: v(formOther.property_address),
+        plot_no: v(formOther.plot_no),
         otherMaker: user.email,
         otherChecker: "",
-        otherUpdateStatus: "other-unverified"
+        otherUpdateStatus: "other-unverified",
       };
-
-      const valuationDoc = doc(db, "valuation", obj.valuationFileNo);
-      await setDoc(valuationDoc, obj, { merge: true });
-      swal("Success !!!", "information updated... Please refresh", "success");
-      load_detail_of_val_fileNo();
-
+      await setDoc(doc(db, "valuation", id), obj, { merge: true });
+      swal("Success", "Property & bank details saved.", "success");
+      afterSave();
+    } catch (e) {
+      swal(String(e));
     }
-    catch (e) {
-      alert(e);
-    }
-
   }
 
-  //////////////////////  save the closing date 
-  async function saveCostInfo() {
-
-
+  async function verifyOtherDetail() {
     try {
-      const x = await swal({
+      const date = new Date().toLocaleDateString();
+      await setDoc(
+        doc(db, "valuation", id),
+        { otherUpdateStatus: "verified", otherChecker: user.email, initSubmitDate: date },
+        { merge: true }
+      );
+      swal("Verified", "Property & bank details verified.", "success");
+      afterSave();
+    } catch (e) {
+      swal(String(e));
+    }
+  }
+
+  const onBankChange = (e) => {
+    const value = e.target.value;
+    setCurrentBank(value);
+    setCurrentBranch("Choose One");
+    setFormOther((f) => ({ ...f, bankName: value, bankBranch: "" }));
+    if (value === "Choose One") {
+      setBranchList([]);
+      return;
+    }
+    const match = allBankListLongTerm.find((b) => b.bankName === value);
+    setBranchList(match?.branchList || []);
+  };
+
+  /* ---------------- cost section ---------------- */
+
+  async function saveCostInfo() {
+    try {
+      const ok = await swal({
         title: "Please confirm your input",
-        text: " total Income " + formCost.totalIncome + " total Expense   " + formCost.totalExpense,
+        text:
+          "Bill Amount: " + formCost.amountofBill +
+          "\nReceived Amount: " + formCost.totalIncome +
+          "\nBook Making Date: " + formCost.bookCloseDate,
         icon: "warning",
         buttons: true,
         dangerMode: true,
       });
-
-      if (!x) {
-        return;
-      }
+      if (!ok) return;
 
       const obj = {
         valuationFileNo: id,
@@ -529,627 +479,459 @@ export default function EditValuationNew() {
         bookValue: formCost.bookValue,
         bookMaker: formCost.bookMaker,
         bookCloseDate: formCost.bookCloseDate,
-
-
         costMaker: user.email,
         costChecker: "",
-        costUpdateStatus: "cost-unverified"
-
-
+        costUpdateStatus: "cost-unverified",
       };
-
-      const valuationDoc = doc(db, "valuation", obj.valuationFileNo);
-      await setDoc(valuationDoc, obj, { merge: true });
-      swal("Success !!!", "information updated... Please refresh", "success");
-      load_detail_of_val_fileNo();
-
-    }
-    catch (e) {
-      alert(e);
+      await setDoc(doc(db, "valuation", id), obj, { merge: true });
+      swal("Success", "Cost details saved.", "success");
+      afterSave();
+    } catch (e) {
+      swal(String(e));
     }
   }
 
-  ///////////////////////////////verify cost detail
-
-  /////////////////////////
   async function verifyCost() {
     try {
-      const today = new Date();
-      const date = today.toLocaleDateString();
-
-
-      const valuationDoc = doc(db, "valuation", formCost.valuationFileNo);
-      await setDoc(valuationDoc, { costUpdateStatus: "verified", costChecker: user.email }, { merge: true });
-      swal("Success !!!", "User information updated... Please refresh", "success");
-      load_detail_of_val_fileNo();
-    }
-    catch (e) {
-      swal(e);
+      await setDoc(
+        doc(db, "valuation", id),
+        { costUpdateStatus: "verified", costChecker: user.email },
+        { merge: true }
+      );
+      swal("Verified", "Cost details verified.", "success");
+      afterSave();
+    } catch (e) {
+      swal(String(e));
     }
   }
 
-  //////////////////////////  Close the file
+  /* ---------------- close / remarks section ---------------- */
+
   async function saveClose() {
     try {
-      const newRemarks = formClose.closeRemarks + "  " + Date();
       if (formClose.closeRemarks.trim() === "") return;
-      const x = await swal({
+      const ok = await swal({
         title: "Please confirm your input",
-        text: " Remarks__ " + formClose.closeRemarks,
+        text: "Remarks: " + formClose.closeRemarks,
         icon: "warning",
         buttons: true,
         dangerMode: true,
       });
+      if (!ok) return;
 
-      if (!x) {
-        return;
-      }
       const obj = {
         valuationFileNo: id,
-        closeRemarks: newRemarks,
+        closeRemarks: formClose.closeRemarks + "  " + Date(),
         closeMaker: user.email,
         closeChecker: "",
-        closeUpdateStatus: "close-unverified"
-
-
+        closeUpdateStatus: "close-unverified",
       };
-
-      const valuationDoc = doc(db, "valuation", obj.valuationFileNo);
-      await setDoc(valuationDoc, obj, { merge: true });
-      swal("Success !!!", "information updated... Please refresh", "success");
-      load_detail_of_val_fileNo();
-
-
-    }
-    catch (e) {
-      alert(e);
+      await setDoc(doc(db, "valuation", id), obj, { merge: true });
+      swal("Success", "Remarks saved. Once verified, the file will be closed.", "success");
+      afterSave();
+    } catch (e) {
+      swal(String(e));
     }
   }
-
-  //////////////////////////////////////////////
 
   async function verifyClose() {
     try {
-      const today = new Date();
-      const date = today.toLocaleDateString();
-
-
-      const valuationDoc = doc(db, "valuation", formClose.valuationFileNo);
-      await setDoc(valuationDoc, { closeUpdateStatus: "verified", closeChecker: user.email }, { merge: true });
-      swal("Success !!!", "User information updated... Please refresh", "success");
-      load_detail_of_val_fileNo();
-
-    }
-    catch (e) {
-      alert(e);
+      await setDoc(
+        doc(db, "valuation", id),
+        { closeUpdateStatus: "verified", closeChecker: user.email },
+        { merge: true }
+      );
+      swal("Verified", "File has been closed.", "success");
+      afterSave();
+    } catch (e) {
+      swal(String(e));
     }
   }
 
-
-
-
-  function current_status() {
-    if (formClose.closeUpdateStatus && formClose.closeUpdateStatus === "verified") {
-
-      return "closed";
-    }
-    return "-";
-  }
-  //////////////  upload file 
+  /* ---------------- files ---------------- */
 
   function manageObjectFiles(event) {
     if (currentFileType === "" || currentFileType === "Select One") {
       inputRef.current.value = null;
-      swal("Please select file type.")
+      swal("Please select the file type first.");
       return;
     }
-
-    if (event.target.files) {
-      const newObjectType = {
-        index: valuationFiles.length + 1,
-        fileType: currentFileType,
-        objectFile: event.target.files[0],
-        fileName: event.target.files[0].name
-      };
-      setValuationFiles(state => [...state, newObjectType]);
-
-      if (allfileTypeAndUrl.length > 0) {
-        setAllFileTypeAndUrl([]);
-      }
-    }
-  }
-  //-----------------  upload the file -------------------
-  async function uploadFile(valfileNo, pdffile, name, fileType) {
-
-
-    if (pdffile) {
-      try {
-
-        const storageRef = ref(storage, `valuation/${valfileNo}/${name}`);
-        const uploadTask = uploadBytesResumable(storageRef, pdffile);
-        const x = await uploadTask.on("state_changed",
-          (snapshot) => {
-
-            const progress =
-              Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100);
-            console.log("Progess" + progress);
-
-          },
-          (error) => {
-            swal(error);
-          },
-          () => {
-
-            getDownloadURL(uploadTask.snapshot.ref).then(async (downloadURL) => {
-              console.log("url " + downloadURL);
-              const newDocObject = {
-                fileType: fileType,
-                fileName: name,
-                fileUrl: downloadURL
-              };
-              listofUrls = [];
-
-              console.log(">>>" + newDocObject);
-
-
-              const docRef = doc(db, "valuation", valfileNo);
-              const docSnap = await getDoc(docRef);
-              if (docSnap.exists()) {
-
-                if (docSnap.data()['files'] !== undefined) {
-                  listofUrls = docSnap.data()['files'];
-                }
-
-              }
-              listofUrls.push(newDocObject);
-
-              // if(listofUrls.length===valuationFiles.length){
-              const userDocRef = doc(db, "valuation", valfileNo);
-              //  await updateDoc(userDocRef, {files: listofUrls}, { merge: true });
-              await updateDoc(userDocRef, { files: listofUrls }, { merge: true });
-              inputRef.current.value = null;
-              swal("success", "success", "success");
-
-              setValuationFiles([]);
-              setCurrentFileType("Select One");
-              //LoadDetailsFromId(valfileNo, listofUrls);
-              //}
-
-
-            });
-
-          }
-        );
-
-      }
-      catch (e) {
-        alert(e);
-
-      }
-      finally {
-        inputRef.current.val = null;
-      }
-
-    }
-
-
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    // only one file is uploaded at a time, so keep just the latest pick
+    setValuationFiles([{ index: 1, fileType: currentFileType, objectFile: file, fileName: file.name }]);
   }
 
-  return (
-
-    <div className="  w-full md:px-24 sm:px-0 text-black ">
-      <div className=" bg-red-400 ">
-        {
-          // real time show
-          user.email == undefined ? <>undefined</> : <>
-            <div class="container mx-auto px-4 py-8 bg-white ">
-
-              <Link to={"/new/valuation/"} className="underline text-blue-400" target="" rel="noopener noreferrer" >                    Go Back   </Link>
-              <div class="bg-blue-100 border border-blue-300 text-blue-700 px-4 py-3 rounded-lg flex items-center space-x-2" role="alert">
-                <svg class="w-5 h-5 text-blue-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M12 2a10 10 0 100 20 10 10 0 000-20z" />
-                </svg>
-                <span className="font-semibold">{current_status() === "closed" ? "File has been closed" : " "}</span>
-                <span> Update All the information about the </span>
-                <span className="font-extrabold">{formclient.valuationFileNo && formclient.valuationFileNo}</span>
-              </div>
-
-              <h1 className="text-lg text-bold text-gray-600 py-4">Customer Detail</h1>
-              <div class="grid grid-cols-1 gap-4 sm:grid-cols-1 lg:grid-cols-3  shadow-lg  bg-gray-100 border-2 py-7 px-3 rounded">
-
-                <div>
-                  <label className="mt-20 ">Client Name</label>
-                  <input type="text" placeholder='Client or Company Name' value={formclient.clientOrcompanyName} onChange={(e) => { setformclient({ ...formclient, clientOrcompanyName: e.target.value }); }} class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Client Address</label>
-                  <input type="text" placeholder="Client Address" value={formclient.clientAddress} onChange={(e) => { setformclient({ ...formclient, clientAddress: e.target.value }); console.log(formclient.clientAddress); }} className="text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-                <div>
-                  <label className="mt-20 ">Client Phone</label>
-                  <input type="text" placeholder="Client Phone" value={formclient.clientPhone} onChange={(e) => { setformclient({ ...formclient, clientPhone: e.target.value }); }} class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Owner Name</label>
-                  <input type="text" placeholder="Owner Name" value={formclient.ownerName} onChange={(e) => { setformclient({ ...formclient, ownerName: e.target.value }); }} className="text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-                <div>
-                  <label className="mt-20 ">Owner Address</label>
-                  <input type="text" placeholder="owner Address" value={formclient.ownerAddress} onChange={(e) => { setformclient({ ...formclient, ownerAddress: e.target.value }); }} className="text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-                <div>
-                  <label className="mt-20 ">Owner phone</label>
-                  <input type="text" placeholder="Owner Phone" value={formclient.ownerPhone} onChange={(e) => { setformclient({ ...formclient, ownerPhone: e.target.value }); }} className="text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-
-                {
-                  formClose.closeUpdateStatus && formClose.closeUpdateStatus === "verified" ?
-                    <div><h1></h1></div> :
-                    formclient.clientUpdateStatus && formclient.clientUpdateStatus === "client-unverified" && formclient.clientMaker === user.email ?
-                      (<div className="p-2 border-1 bg-slate-400">
-                        <h1>Please verify from other user</h1>
-                      </div>) :
-
-                      formclient.clientUpdateStatus === "client-unverified" && formclient.clientMaker !== user.email ?
-                        <>  <label className=" ">{ }</label>
-                          <button id="idsaveclientinfo" onClick={() => verifyClientInfo()} className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-300 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-400 cursor-pointer" >Verify</button>
-                        </> :
-                        <div>
-                          <label className=" ">{ }</label>
-                          <button id="idsaveclientinfo" onClick={() => saveClientInfo()} className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-300 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-400 cursor-pointer" >Update</button>
-                        </div>
-
-                }
-
-
-              </div>
-
-
-              <div className="h-4"></div>
-              <h1 className="text-lg text-bold text-gray-600 py-4">Others Detail</h1>
-              <div class="grid grid-cols-1 gap-4 sm:grid-cols-1 lg:grid-cols-3  shadow-lg  border-2 py-7 px-3 rounded  bg-gray-100 ">
-
-                <div>
-                  <label className="mt-20 ">Lat Long</label>
-                  <input value={formOther.latlong} onChange={(e) => { setFormOther({ ...formOther, latlong: e.target.value }); }} type="text" placeholder="Lat Long" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-                  
-                  <div>
-                  <label className="mt-20 ">Lat </label>
-                  <input value={formOther.latitude} onChange={(e) => { setFormOther({ ...formOther, latitude: e.target.value }); }} type="text" placeholder="Lat " class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                 <div>
-                  <label className="mt-20 "> Long</label>
-                  <input value={formOther.longitude} onChange={(e) => { setFormOther({ ...formOther, longitude: e.target.value }); }} type="text" placeholder="Long" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-                <div>
-                  <label className="mt-20 "> property_address</label>
-                  <input value={formOther.property_address} onChange={(e) => { setFormOther({ ...formOther, property_address: e.target.value }); }} type="text" placeholder="Long" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-                 
-                 <div>
-                  <label className="mt-20 "> plot_no</label>
-                  <input value={formOther.plot_no} onChange={(e) => { setFormOther({ ...formOther, plot_no: e.target.value }); }} type="text" placeholder="Long" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-   
-
-
-                <div>
-                  <label className="mt-20 ">Field Charge Cost</label>
-                  <input type="text" value={formOther.fieldchargeCost} onChange={(e) => { setFormOther({ ...formOther, fieldchargeCost: e.target.value }); }} placeholder="Field Charge Cost" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Bank Name  </label>
-                  <select ref={bankRef} value={currentBank} defaultValue={'Choose One'} onChange={
-                    (e) => {
-                      setCurrentBank(e.target.value);
-
-                      // setClaimTypeState(e.target.value)
-
-                      setFormOther({ ...formOther, bankName: e.target.value });
-                      if (e.target.value === "Select One") return;
-
-                      const filterData = allBankListLongTerm.filter((object) => {
-                        return object.bankName === e.target.value;
-                      }
-                      );
-                      if (filterData.length > 0)
-                        setBranchList(filterData[0].branchList)
-                      else
-                        setBranchList([])
-
-                    }} className="text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                    <option value="Choose One" selected>Choose One</option>
-                    {
-                      bankList.map((e, index) => {
-                        return <option key={index} value={e}>{e}</option>
-                      })
-                    }
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Branch Name </label>
-                  <select ref={branchRef} value={currentBranch} defaultValue={'Select One'} onChange={
-                    (e) => {
-                      setCurrentBranch(e.target.value);
-
-                      // setClaimTypeState(e.target.value)
-                      setFormOther({ ...formOther, bankBranch: e.target.value });
-
-                      console.log(branchRef.current.value);
-
-                    }
-                  } className="text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                    <option value="Choose One" selected>Choose One</option>
-                    {
-                      branchList.map((e, index) => {
-                        return <option key={index} value={e}>{e}</option>
-                      })
-                    }
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Property Type</label>
-                  <select ref={selectRef} value={currentPropertyType} defaultValue={'Select One'} onChange={
-                    (e) => {
-                      setCurrentPropertyType(e.target.value);
-
-                      // setClaimTypeState(e.target.value)
-                      setFormOther({ ...formOther, propertyType: e.target.value });
-
-                    }
-                  } className="text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                    <option value="Choose One" selected>Choose One</option>
-                    {
-                      propertyTypes.map((e, index) => {
-                        return <option key={index} value={e}>{e}</option>
-                      })
-                    }
-                  </select>
-                </div>
-
-
-                {
-                  formClose.closeUpdateStatus && formClose.closeUpdateStatus === "verified" ?
-                    <div><h1></h1></div> :
-                    formOther.otherUpdateStatus && formOther.otherUpdateStatus === "other-unverified" && formOther.otherMaker === user.email ?
-                      (<div className="p-2 border-1 bg-slate-400">
-                        <h1>Please verify from other user</h1>
-                      </div>) :
-
-                      formOther.otherUpdateStatus === "other-unverified" && formOther.otherMaker !== user.email ?
-                        <>  <label className=" ">{ }</label>
-                          <button id="idsaveotherinfo" onClick={() => verifyOtherDetail()} className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-300 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-400 cursor-pointer" >Verify</button>
-                        </> :
-                        <div>
-                          <label className=" ">{ }</label>
-                          <button id="idsaveotherinfo" onClick={() => saveOtherDetail()} className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-300 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-400 cursor-pointer" >Update</button>
-                        </div>
-
-                }
-
-
-
-              </div>
-
-
-
-              <div className="h-4"></div>
-              <h1 className="text-lg text-bold text-gray-600 py-4">Add File Detail</h1>
-              <div class="grid grid-cols-1 gap-4 sm:grid-cols-1 lg:grid-cols-3  shadow-lg  border-2 py-7 px-3 rounded  bg-gray-100 ">
-
-
-
-                <div>
-                  <label className="mt-20 ">File type</label>
-                  <select value={currentFileType} onChange={(event) => { setCurrentFileType(event.target.value) }} className="text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                    <option selected className='bg-gray-600 rounded-lg   font-normal text-white' value="Select One">Select One</option>
-                    <option className=' bg-white rounded-lg   font-normal text-black' value="Lalpurja">Lalpurja</option>
-                    <option className='bg-white rounded-lg  font-normal text-black' value="Naksa">Naksa</option>
-                    <option className=' bg-white rounded-lg   font-normal text-black' value="TwoPage">TwoPage</option>
-                    <option className='bg-white rounded-lg  font-normal text-black' value="Book">Book</option>
-                    <option className='bg-white rounded-lg  font-normal text-black' value="Other">Other</option>
-
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Choose File</label>
-                  <input type="file" ref={inputRef} accept="" onChange={(event) => { manageObjectFiles(event) }} placeholder="First Name" class=" text-black w-full px-4 py-1 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-
-                <div>
-                  <label className=" "></label>
-                  <button onClick={async () => {
-                    try {
-
-
-                      if (valuationFiles.length < 1 || valuationFiles.length > 1) {
-                        alert("Only one file can be save at a time,either 0 file or more than 1 file selected. ");
-                        return;
-                      };
-                      uploadFile(formCost.valuationFileNo, valuationFiles[0].objectFile, valuationFiles[0].objectFile.name, valuationFiles[0].fileType);
-
-                    }
-                    catch (e) {
-                      alert(e);
-                    }
-                  }} type="submit" className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-500 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-400 cursor-pointer" >
-                    Update
-                  </button>
-                </div>
-
-
-
-                <div>
-                  <table className="min-w-full border border-gray-200 text-sm text-left">
-                    <thead className="bg-gray-100">
-                      <tr>
-                        <th className="border px-4 py-2 w-12">#</th>
-                        <th className="border px-4 py-2 w-32">File Type</th>
-                        <th className="border px-4 py-2 w-60">File Name</th>
-                        <th className="border px-4 py-2 w-20">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {allfileTypeAndUrl &&
-                        allfileTypeAndUrl.map((e, index) => (
-                          <tr key={index} className="hover:bg-gray-50">
-                            <td className="border px-4 py-2">{index + 1}</td>
-                            <td className="border px-4 py-2">{e.fileType}</td>
-                            <td className="border px-4 py-2">
-                              {e.fileName.toString().slice(0, 20)}
-                            </td>
-                            <td className="border px-4 py-2 text-red-600 underline cursor-pointer"
-                              onClick={async () => {
-                                // deleteFromStorage(form.valuationFileNo, e.fileName.toString());
-                              }}>
-                              Delete
-                            </td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-
-                </div>
-              </div>
-
-
-
-              <div className="h-4"></div>
-              <h1 className="text-lg text-bold text-gray-600 py-4">Add or Update Cost Detail</h1>
-              <div class="grid    bg-gray-100   grid-cols-1 gap-4 sm:grid-cols-1 lg:grid-cols-3  shadow-lg  border-2 py-7 px-3 rounded">
-
-
-
-                {/* <div>
-    <label className="mt-20 ">Total Expense</label>
-     <input type="text"  value={formCost.totalExpense} onChange={(e)=>{setFormCost({...formCost, totalExpense: e.target.value}) ;  }} placeholder="Total Expense" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-    </div> */}
-
-                <div>
-                  <label className="mt-20 ">FMV Value</label>
-                  <input type="text" value={formCost.fmvValue} onChange={(e) => { setFormCost({ ...formCost, fmvValue: e.target.value }); }} placeholder="Fmv Value" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                {/* <div>
-    <label className="mt-20 ">Book Value</label>
-     <input type="text"  value={formCost.bookValue} onChange={(e)=>{setFormCost({...formCost, bookValue: e.target.value}) ;  } } placeholder="Book Value" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-    </div> */}
-
-                <div>
-                  <label className="mt-20 ">Amount Of Bill</label>
-                  <input type="text" placeholder="Amount of Bill" value={formCost.amountofBill} onChange={(e) => { setFormCost({ ...formCost, amountofBill: e.target.value }); }} class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-                <div>
-                  <label className="mt-20 ">Final Received Amount From Customer </label>
-                  <input type="text" value={formCost.totalIncome} onChange={(e) => { setFormCost({ ...formCost, totalIncome: e.target.value }); }} placeholder="Final Received Amount" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Two Page Maker</label>
-                  <input type="text" value={formCost.twopageMaker} onChange={(e) => { setFormCost({ ...formCost, twopageMaker: e.target.value }); }} placeholder="Two Page Maker" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Book Maker</label>
-                  <input type="text" placeholder="Book Maker" value={formCost.bookMaker} onChange={(e) => { setFormCost({ ...formCost, bookMaker: e.target.value }); }} class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                <div>
-                  <label className="mt-20 ">Book Close Date</label>
-                  <input type="date" placeholder="Book Close Date" value={formCost.bookCloseDate} onChange={(e) => { setFormCost({ ...formCost, bookCloseDate: e.target.value }); }} class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-
-                {
-                  formClose.closeUpdateStatus && formClose.closeUpdateStatus === "verified" ?
-                    <div><h1></h1></div> :
-
-                    formCost.costUpdateStatus && formCost.costUpdateStatus === "cost-unverified" && formCost.costMaker === user.email ?
-                      (<div className="p-2 border-1 bg-slate-400">
-                        <h1>Please verify from other user</h1>
-                      </div>) :
-
-                      formCost.costUpdateStatus === "cost-unverified" && formCost.costMaker !== user.email ?
-                        <>  <label className=" ">{ }</label>
-                          <button id="idsaveotherinfo" onClick={() => verifyCost()} className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-300 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-400 cursor-pointer" >Verify</button>
-                        </> :
-                        <div>
-                          <label className=" ">{ }</label>
-                          <button id="idsaveotherinfo" onClick={() => saveCostInfo()} className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-300 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-400 cursor-pointer" >Update</button>
-                        </div>
-
-                }
-
-
-
-
-
-
-
-
-              </div>
-              {//--------------------------close
-              }
-
-              <div className="h-4"></div>
-              <h1 className="text-lg text-bold text-gray-600 py-4">Add any remarks</h1>
-              <div class="grid   bg-gray-100  grid-cols-1  gap-4 sm:grid-cols-1 lg:grid-cols-3  shadow-lg  border-2 py-7 px-3 rounded">
-
-                <div>
-                  <label className="mt-20 "> Closing Remarks</label>
-                  <textarea value={formClose.closeRemarks} onChange={(e) => { setFormClose({ ...formClose, closeRemarks: e.target.value }); }} rows="3" cols="10" type="text" placeholder="First Name" class=" text-black w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" />
-                </div>
-
-                {
-                  formClose.closeUpdateStatus && formClose.closeUpdateStatus === "verified" ?
-                    <div><h1></h1></div> :
-
-                    formClose.closeUpdateStatus && formClose.closeUpdateStatus === "close-unverified" && formClose.closeMaker === user.email ?
-                      (<div className="p-2 border-1 bg-slate-400">
-                        <h1>Please verify from other user</h1>
-                      </div>) :
-
-                      formClose.closeUpdateStatus === "close-unverified" && formClose.closeMaker !== user.email ?
-                        <> <div>  <label className=" ">{ }</label>
-                          <button id="idsaveotherinfo" onClick={() => verifyClose()} className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-300 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-green-600 cursor-pointer" >Verify</button>
-                        </div>
-                        </> :
-                        <div>
-                          <label className=" ">{ }</label>
-                          <button id="idsaveotherinfo" onClick={() => saveClose()} className="mt-6 text-black w-full px-4 py-2 border hover:bg-gray-300 border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-400 cursor-pointer" >Update</button>
-                        </div>
-
-                }
-
-
-
-
-              </div>
-
-
-
-
-            </div>
-
-
-            <div className="h-11  bg-white"> </div>
-
-          </>
+  function uploadFile(valfileNo, file, name, fileType) {
+    if (!file) return;
+    const uploadTask = uploadBytesResumable(ref(storage, `valuation/${valfileNo}/${name}`), file);
+    setUploadProgress(0);
+
+    uploadTask.on(
+      "state_changed",
+      (snap) => setUploadProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100)),
+      (error) => {
+        setUploadProgress(null);
+        swal(String(error));
+      },
+      async () => {
+        try {
+          const downloadURL = await getDownloadURL(uploadTask.snapshot.ref);
+          const docRef = doc(db, "valuation", valfileNo);
+          const snap = await getDoc(docRef);
+          const files = snap.exists() && Array.isArray(snap.data().files) ? [...snap.data().files] : [];
+          files.push({ fileType, fileName: name, fileUrl: downloadURL });
+          await updateDoc(docRef, { files });
+
+          if (inputRef.current) inputRef.current.value = null;
+          setValuationFiles([]);
+          setCurrentFileType("Select One");
+          swal("Uploaded", `${name} saved as ${fileType}.`, "success");
+          afterSave();
+        } catch (e) {
+          swal(String(e));
+        } finally {
+          setUploadProgress(null);
         }
+      }
+    );
+  }
+
+  const handleUpload = () => {
+    if (valuationFiles.length !== 1) {
+      swal("Please choose a file type and a file first.");
+      return;
+    }
+    const f = valuationFiles[0];
+    uploadFile(id, f.objectFile, f.objectFile.name, f.fileType);
+  };
+
+  /* ---------------- render ---------------- */
+
+  const bill = num(formCost.amountofBill);
+  const received = num(formCost.totalIncome);
+  const due = bill !== null ? bill - (received || 0) : null;
+
+  const wrapper = (content) =>
+    isModal ? (
+      <div className="text-gray-900">{content}</div>
+    ) : (
+      <div className="min-h-screen w-full bg-gray-50 px-0 py-6 text-gray-900 md:px-8">
+        <div className="mx-auto max-w-6xl overflow-hidden rounded-xl border border-gray-200 bg-gray-50 shadow-sm">
+          {content}
+        </div>
       </div>
-    </div>
+    );
 
+  if (!userEmail) return wrapper(<p className="p-8 text-center text-sm text-gray-500">Loading user…</p>);
+  if (loading) return wrapper(<p className="p-8 text-center text-sm text-gray-500">Loading file {id}…</p>);
+  if (notFound)
+    return wrapper(
+      <div className="p-8 text-center">
+        <p className="text-sm text-gray-600">File “{id}” was not found.</p>
+        {isModal && (
+          <button onClick={onClose} className={`${btnPrimary} mt-4`}>
+            Close
+          </button>
+        )}
+      </div>
+    );
+
+  return wrapper(
+    <>
+      {/* Header */}
+      <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-gray-200 bg-white/95 px-5 py-4 backdrop-blur">
+        <div>
+          {!isModal && (
+            <Link to="/new/valuation/" className="mb-1 inline-flex items-center gap-1 text-xs text-green-700 hover:underline">
+              <HiArrowLeft className="h-3.5 w-3.5" /> Back to list
+            </Link>
+          )}
+          <p className="text-xs uppercase tracking-wide text-gray-500">Valuation file</p>
+          <h1 className="text-xl font-bold">{formclient.valuationFileNo || id}</h1>
+          {formclient.clientOrcompanyName && (
+            <p className="text-sm text-gray-600">{formclient.clientOrcompanyName}</p>
+          )}
+        </div>
+        <div className="flex items-center gap-3">
+          {isClosed ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-gray-800 px-3 py-1 text-xs font-semibold text-white">
+              <HiLockClosed className="h-3.5 w-3.5" /> Closed
+            </span>
+          ) : (
+            <span className="rounded-full bg-green-100 px-3 py-1 text-xs font-semibold text-green-800">Open</span>
+          )}
+          {isModal && (
+            <button onClick={onClose} aria-label="Close" className="rounded-full p-1.5 text-gray-500 hover:bg-gray-100 hover:text-gray-800">
+              <HiX className="h-6 w-6" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="space-y-5 p-4 sm:p-6">
+        {/* Customer */}
+        <Section
+          icon={HiUser}
+          title="Customer details"
+          status={formclient.clientUpdateStatus}
+          footer={
+            <>
+              <MakerChecker maker={formclient.clientMaker} checker={formclient.clientChecker} />
+              <ActionArea
+                isClosed={isClosed}
+                status={formclient.clientUpdateStatus}
+                pendingValue="client-unverified"
+                maker={formclient.clientMaker}
+                userEmail={userEmail}
+                onSave={saveClientInfo}
+                onVerify={verifyClientInfo}
+              />
+            </>
+          }
+        >
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="Client name">
+              <TextInput disabled={isClosed} value={formclient.clientOrcompanyName} placeholder="Client or company name"
+                onChange={(e) => setformclient({ ...formclient, clientOrcompanyName: e.target.value })} />
+            </Field>
+            <Field label="Client address">
+              <TextInput disabled={isClosed} value={formclient.clientAddress} placeholder="Client address"
+                onChange={(e) => setformclient({ ...formclient, clientAddress: e.target.value })} />
+            </Field>
+            <Field label="Client phone">
+              <TextInput disabled={isClosed} value={formclient.clientPhone} placeholder="Client phone"
+                onChange={(e) => setformclient({ ...formclient, clientPhone: e.target.value })} />
+            </Field>
+            <Field label="Owner name">
+              <TextInput disabled={isClosed} value={formclient.ownerName} placeholder="Owner name"
+                onChange={(e) => setformclient({ ...formclient, ownerName: e.target.value })} />
+            </Field>
+            <Field label="Owner address">
+              <TextInput disabled={isClosed} value={formclient.ownerAddress} placeholder="Owner address"
+                onChange={(e) => setformclient({ ...formclient, ownerAddress: e.target.value })} />
+            </Field>
+            <Field label="Owner phone">
+              <TextInput disabled={isClosed} value={formclient.ownerPhone} placeholder="Owner phone"
+                onChange={(e) => setformclient({ ...formclient, ownerPhone: e.target.value })} />
+            </Field>
+          </div>
+        </Section>
+
+        {/* Property, location & bank */}
+        <Section
+          icon={HiLocationMarker}
+          title="Property, location & bank"
+          status={formOther.otherUpdateStatus}
+          footer={
+            <>
+              <MakerChecker maker={formOther.otherMaker} checker={formOther.otherChecker} />
+              <ActionArea
+                isClosed={isClosed}
+                status={formOther.otherUpdateStatus}
+                pendingValue="other-unverified"
+                maker={formOther.otherMaker}
+                userEmail={userEmail}
+                onSave={saveOtherDetail}
+                onVerify={verifyOtherDetail}
+              />
+            </>
+          }
+        >
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="Property type">
+              <SelectInput disabled={isClosed} options={PROPERTY_TYPES} value={currentPropertyType}
+                onChange={(e) => {
+                  setCurrentPropertyType(e.target.value);
+                  setFormOther({ ...formOther, propertyType: e.target.value });
+                }} />
+            </Field>
+            <Field label="Property address" className="sm:col-span-2">
+              <TextInput disabled={isClosed} value={formOther.property_address} placeholder="Property address"
+                onChange={(e) => setFormOther({ ...formOther, property_address: e.target.value })} />
+            </Field>
+            <Field label="Plot no">
+              <TextInput disabled={isClosed} value={formOther.plot_no} placeholder="Plot no"
+                onChange={(e) => setFormOther({ ...formOther, plot_no: e.target.value })} />
+            </Field>
+            <Field label="Lat long">
+              <TextInput disabled={isClosed} value={formOther.latlong} placeholder="e.g. 27.7172, 85.3240"
+                onChange={(e) => setFormOther({ ...formOther, latlong: e.target.value })} />
+            </Field>
+            <Field label="Field charge cost">
+              <TextInput disabled={isClosed} value={formOther.fieldchargeCost} placeholder="Field charge cost"
+                onChange={(e) => setFormOther({ ...formOther, fieldchargeCost: e.target.value })} />
+            </Field>
+            <Field label="Latitude">
+              <TextInput disabled={isClosed} value={formOther.latitude} placeholder="Latitude"
+                onChange={(e) => setFormOther({ ...formOther, latitude: e.target.value })} />
+            </Field>
+            <Field label="Longitude">
+              <TextInput disabled={isClosed} value={formOther.longitude} placeholder="Longitude"
+                onChange={(e) => setFormOther({ ...formOther, longitude: e.target.value })} />
+            </Field>
+            <div className="hidden lg:block" />
+            <Field label="Bank name">
+              <SelectInput disabled={isClosed} options={bankList} value={currentBank} onChange={onBankChange} />
+            </Field>
+            <Field label="Branch name">
+              <SelectInput disabled={isClosed} options={branchList} value={currentBranch}
+                onChange={(e) => {
+                  setCurrentBranch(e.target.value);
+                  setFormOther({ ...formOther, bankBranch: e.target.value });
+                }} />
+            </Field>
+          </div>
+        </Section>
+
+        {/* Cost */}
+        <Section
+          icon={HiCurrencyRupee}
+          title="Bill, payment & book"
+          status={formCost.costUpdateStatus}
+          footer={
+            <>
+              <MakerChecker maker={formCost.costMaker} checker={formCost.costChecker} />
+              <ActionArea
+                isClosed={isClosed}
+                status={formCost.costUpdateStatus}
+                pendingValue="cost-unverified"
+                maker={formCost.costMaker}
+                userEmail={userEmail}
+                onSave={saveCostInfo}
+                onVerify={verifyCost}
+              />
+            </>
+          }
+        >
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="FMV value">
+              <TextInput disabled={isClosed} value={formCost.fmvValue} placeholder="FMV value"
+                onChange={(e) => setFormCost({ ...formCost, fmvValue: e.target.value })} />
+            </Field>
+            <Field label="Bill amount">
+              <TextInput disabled={isClosed} inputMode="decimal" value={formCost.amountofBill} placeholder="Bill amount"
+                onChange={(e) => setFormCost({ ...formCost, amountofBill: e.target.value })} />
+            </Field>
+            <Field label="Received amount (from customer)">
+              <TextInput disabled={isClosed} inputMode="decimal" value={formCost.totalIncome} placeholder="Received amount"
+                onChange={(e) => setFormCost({ ...formCost, totalIncome: e.target.value })} />
+            </Field>
+            <Field label="Book making date">
+              <TextInput disabled={isClosed} type="date" value={formCost.bookCloseDate}
+                onChange={(e) => setFormCost({ ...formCost, bookCloseDate: e.target.value })} />
+            </Field>
+            <Field label="Two page maker">
+              <TextInput disabled={isClosed} value={formCost.twopageMaker} placeholder="Two page maker"
+                onChange={(e) => setFormCost({ ...formCost, twopageMaker: e.target.value })} />
+            </Field>
+            <Field label="Book maker">
+              <TextInput disabled={isClosed} value={formCost.bookMaker} placeholder="Book maker"
+                onChange={(e) => setFormCost({ ...formCost, bookMaker: e.target.value })} />
+            </Field>
+          </div>
+
+          {bill !== null && (
+            <div className="mt-4 flex flex-wrap gap-x-6 gap-y-1 rounded-lg bg-gray-50 px-4 py-2 text-sm">
+              <span>Bill: <b>{bill.toLocaleString("en-IN")}</b></span>
+              <span>Received: <b>{(received || 0).toLocaleString("en-IN")}</b></span>
+              <span className={due > 0 ? "text-amber-700" : "text-green-700"}>
+                Due: <b>{due.toLocaleString("en-IN")}</b>
+              </span>
+            </div>
+          )}
+        </Section>
+
+        {/* Files */}
+        <Section icon={HiPaperClip} title="Files">
+          <div className="grid grid-cols-1 items-end gap-4 sm:grid-cols-3">
+            <Field label="File type">
+              <SelectInput disabled={isClosed} placeholder="Select One" options={FILE_TYPES} value={currentFileType}
+                onChange={(e) => setCurrentFileType(e.target.value)} />
+            </Field>
+            <Field label="Choose file">
+              <input
+                type="file"
+                ref={inputRef}
+                disabled={isClosed}
+                onChange={manageObjectFiles}
+                className="block w-full text-sm text-gray-700 file:mr-3 file:rounded-lg file:border-0 file:bg-green-50 file:px-3 file:py-2 file:text-sm file:font-medium file:text-green-800 hover:file:bg-green-100"
+              />
+            </Field>
+            <div>
+              <button onClick={handleUpload} disabled={isClosed || uploadProgress !== null} className={`${btnPrimary} w-full`}>
+                {uploadProgress !== null ? `Uploading… ${uploadProgress}%` : "Upload file"}
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-5 overflow-hidden rounded-lg border border-gray-200">
+            <table className="min-w-full text-left text-sm">
+              <thead className="bg-gray-50 text-xs uppercase text-gray-500">
+                <tr>
+                  <th className="px-4 py-2 w-12">#</th>
+                  <th className="px-4 py-2">Type</th>
+                  <th className="px-4 py-2">File name</th>
+                  <th className="px-4 py-2 w-24"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {allfileTypeAndUrl.length === 0 && (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-4 text-center text-gray-500">No files uploaded yet.</td>
+                  </tr>
+                )}
+                {allfileTypeAndUrl.map((f, index) => (
+                  <tr key={index} className="hover:bg-gray-50">
+                    <td className="px-4 py-2 text-gray-500">{index + 1}</td>
+                    <td className="px-4 py-2">
+                      <span className="rounded bg-green-50 px-2 py-0.5 text-xs font-medium text-green-800">{f.fileType}</span>
+                    </td>
+                    <td className="max-w-xs truncate px-4 py-2" title={f.fileName}>{f.fileName}</td>
+                    <td className="px-4 py-2">
+                      <a href={f.fileUrl} target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-blue-700 hover:underline">
+                        Open
+                      </a>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Section>
+
+        {/* Remarks / close */}
+        <Section
+          icon={HiChatAlt2}
+          title="Closing remarks"
+          status={formClose.closeUpdateStatus}
+          footer={
+            <>
+              <MakerChecker maker={formClose.closeMaker} checker={formClose.closeChecker} />
+              <ActionArea
+                isClosed={isClosed}
+                status={formClose.closeUpdateStatus}
+                pendingValue="close-unverified"
+                maker={formClose.closeMaker}
+                userEmail={userEmail}
+                onSave={saveClose}
+                onVerify={verifyClose}
+              />
+            </>
+          }
+        >
+          <Field label="Remarks (verifying these closes the file)">
+            <textarea
+              rows={3}
+              disabled={isClosed}
+              value={formClose.closeRemarks}
+              placeholder="Write closing remarks…"
+              onChange={(e) => setFormClose({ ...formClose, closeRemarks: e.target.value })}
+              className={inputCls}
+            />
+          </Field>
+        </Section>
+      </div>
+    </>
   );
-
 }
